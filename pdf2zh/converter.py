@@ -1,5 +1,6 @@
 import concurrent.futures
 import logging
+import os
 import re
 import unicodedata
 from enum import Enum
@@ -56,6 +57,22 @@ from pdf2zh.translator import (
 )
 
 log = logging.getLogger(__name__)
+
+
+def _embed_font_basename(font_path: str) -> str:
+    return os.path.basename(font_path).lower() if font_path else ""
+
+
+def is_gonoto_universal_font(font_path: str) -> bool:
+    """True when the embedded file is Go Noto Universal (safe for noto-only paragraph rendering)."""
+    base = _embed_font_basename(font_path)
+    return "gonotokurrent" in base or "go-noto" in base
+
+
+def is_cjk_serif_embed_font(font_path: str) -> bool:
+    """True when the embedded file is Noto Serif CJK / Source Han (Latin via tiro is safer)."""
+    base = _embed_font_basename(font_path)
+    return "notoserifcjk" in base or "sourcehan" in base
 
 
 def _clip(val: int, lo: int, hi: int) -> int:
@@ -164,6 +181,7 @@ class TranslateConverter(PDFConverterEx):
         envs: Dict = None,
         prompt: Template = None,
         ignore_cache: bool = False,
+        embed_font_path: str = "",
     ) -> None:
         super().__init__(rsrcmgr)
         self.vfont = vfont
@@ -172,6 +190,7 @@ class TranslateConverter(PDFConverterEx):
         self.layout = layout
         self.noto_name = noto_name
         self.noto = noto
+        self.embed_font_path = embed_font_path or ""
         self.translator: BaseTranslator = None
         # e.g. "ollama:gemma2:9b" -> ["ollama", "gemma2:9b"]
         param = service.split(":", 1)
@@ -185,6 +204,38 @@ class TranslateConverter(PDFConverterEx):
                 self.translator = translator(lang_in, lang_out, service_model, envs=envs, prompt=prompt, ignore_cache=ignore_cache)
         if not self.translator:
             raise ValueError("Unsupported translation service")
+        if self.embed_font_path:
+            log.warning(
+                "pdf2zh converter: lang_out=%s embed=%s gonoto=%s cjk_serif=%s noto_only=%s",
+                lang_out,
+                os.path.basename(self.embed_font_path),
+                is_gonoto_universal_font(self.embed_font_path),
+                is_cjk_serif_embed_font(self.embed_font_path),
+                self._use_noto_only_for_paragraphs(),
+            )
+
+    def _use_noto_only_for_paragraphs(self) -> bool:
+        """Render translated paragraphs entirely through embedded `noto` when safe (GoNoto universal)."""
+        if self.noto_name != "noto":
+            return False
+        if is_gonoto_universal_font(self.embed_font_path):
+            return True
+        if is_cjk_serif_embed_font(self.embed_font_path):
+            return False
+        return False
+
+    def _pick_paragraph_font_for_char(self, ch: str) -> str:
+        if self._use_noto_only_for_paragraphs():
+            return self.noto_name
+        fcur_: str | None = None
+        try:
+            if self.fontmap["tiro"].to_unichr(ord(ch)) == ch:
+                fcur_ = "tiro"
+        except Exception:
+            pass
+        if fcur_ is None:
+            fcur_ = self.noto_name
+        return fcur_
 
     def receive_layout(self, ltpage: LTPage):
         # 段落
@@ -391,7 +442,13 @@ class TranslateConverter(PDFConverterEx):
         # C. 新文档排版
         def raw_string(fcur: str, cstk: str):  # 编码字符串
             if fcur == self.noto_name:
-                return "".join(["%04x" % self.noto.has_glyph(ord(c)) for c in cstk])
+                hex_parts = []
+                for c in cstk:
+                    gid = self.noto.has_glyph(ord(c))
+                    if gid == 0:
+                        gid = self.noto.has_glyph(ord("?")) or 0
+                    hex_parts.append("%04x" % gid)
+                return "".join(hex_parts)
             elif isinstance(self.fontmap[fcur], PDFCIDFont):  # 判断编码长度
                 return "".join(["%04x" % ord(c) for c in cstk])
             else:
@@ -446,14 +503,7 @@ class TranslateConverter(PDFConverterEx):
                         mod = var[vid][-1].width
                 else:
                     ch = new[ptr]
-                    fcur_ = None
-                    try:
-                        if fcur_ is None and self.fontmap["tiro"].to_unichr(ord(ch)) == ch:
-                            fcur_ = "tiro"
-                    except Exception:
-                        pass
-                    if fcur_ is None:
-                        fcur_ = self.noto_name
+                    fcur_ = self._pick_paragraph_font_for_char(ch)
                     if fcur_ == self.noto_name:
                         adv = self.noto.char_lengths(ch, layout_size)[0]
                     else:

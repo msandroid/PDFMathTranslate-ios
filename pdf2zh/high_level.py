@@ -183,6 +183,11 @@ def translate_patch(
 ) -> None:
     rsrcmgr = PDFResourceManager()
     layout = {}
+    embed_path = ""
+    if kwarg:
+        fp = kwarg.get("font_path")
+        if fp:
+            embed_path = str(fp)
     device = TranslateConverter(
         rsrcmgr,
         vfont,
@@ -197,6 +202,7 @@ def translate_patch(
         envs,
         prompt,
         ignore_cache,
+        embed_font_path=embed_path,
     )
 
     assert device is not None
@@ -329,12 +335,21 @@ def translate_stream(
         noto_name = NOTO_NAME
         noto = Font(noto_name, font_path)
         font_list.append((noto_name, font_path))
+        logger.warning(
+            "pdf2zh: translate_stream lang_out=%s embed_font=%s noto_name=%s",
+            lang_out,
+            font_path,
+            noto_name,
+        )
     else:
         logger.warning(
-            "Remote font unavailable; using built-in tiro only for layout metrics"
+            "pdf2zh: remote/bundle font unavailable for lang_out=%s; "
+            "using built-in tiro only (CJK/Latin PDF text may mojibake)",
+            lang_out,
         )
         noto_name = "tiro"
         noto = Font("tiro", None)
+        font_path = ""
 
     doc_en = Document(stream=stream)
     stream = io.BytesIO()
@@ -557,6 +572,17 @@ def translate(
 
 def download_remote_fonts(lang: str) -> Optional[str]:
     lang = lang.lower()
+    # Prefer Go Noto Universal from the app bundle for every target language when present.
+    # Noto Serif CJK OTF + Latin via has_glyph() alone caused mojibake on iOS for mixed scripts.
+    gonoto_bundled = _try_font_from_bundle_dir("GoNotoKurrent-Regular.ttf")
+    if gonoto_bundled:
+        logger.warning(
+            "pdf2zh: using bundled GoNoto universal font for lang=%s: %s",
+            lang,
+            gonoto_bundled,
+        )
+        return gonoto_bundled
+
     LANG_NAME_MAP = {
         **{la: "GoNotoKurrent-Regular.ttf" for la in noto_list},
         **{
@@ -574,6 +600,7 @@ def download_remote_fonts(lang: str) -> Optional[str]:
 
     bundled = _try_font_from_bundle_dir(font_name)
     if bundled:
+        logger.warning("pdf2zh: using bundled font for lang=%s: %s", lang, bundled)
         return bundled
 
     # docker
