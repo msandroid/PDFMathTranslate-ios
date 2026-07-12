@@ -204,6 +204,28 @@ class OnnxModel(DocLayoutModel):
         return [YoloResult(boxes=preds, names=self._names)]
 
 
+OnnxModel._swift_inference_fn = None
+
+
+def _create_swift_ctypes_bridge_callable():
+    """Return swift_doclayout_inference from the host app binary for Swift registration."""
+    import ctypes
+
+    try:
+        main_program = ctypes.CDLL(None)
+        fn = main_program.swift_doclayout_inference
+        fn.restype = ctypes.c_int32
+        fn.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+        ]
+        return fn
+    except (OSError, AttributeError):
+        return None
+
+
 # --- IOSBridgeModel: uses ctypes to call Swift ONNX bridge on iOS ---
 
 class IOSBridgeModel(DocLayoutModel):

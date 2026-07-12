@@ -40,6 +40,9 @@ from pdfminer.utils import (
 
 log = logging.getLogger(__name__)
 
+# Sentinel: do_f/do_f_a/do_B/do_B_a return this to omit fill ops from ops_base (body text backgrounds).
+_SKIP_FILL_OP = object()
+
 
 def safe_float(o: Any) -> Optional[float]:
     try:
@@ -57,12 +60,35 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
     def __init__(
         self, rsrcmgr: PDFResourceManager, device: PDFDevice, obj_patch
     ) -> None:
-        self.rsrcmgr = rsrcmgr
-        self.device = device
+        super().__init__(rsrcmgr, device)
         self.obj_patch = obj_patch
 
     def dup(self) -> "PDFPageInterpreterEx":
-        return self.__class__(self.rsrcmgr, self.device, self.obj_patch)
+        child = self.__class__(self.rsrcmgr, self.device, self.obj_patch)
+        pageid = self._resolve_layout_page_id()
+        if pageid is not None:
+            child._layout_page_id = pageid
+        return child
+
+    def _resolve_layout_page_id(self) -> Optional[int]:
+        """Page index for layout mask; Form XObject streams may not have cur_item yet."""
+        pageid = getattr(self, "_layout_page_id", None)
+        if pageid is not None:
+            return pageid
+        cur_item = getattr(self, "cur_item", None)
+        if cur_item is not None:
+            return getattr(cur_item, "pageid", None)
+        return None
+
+    def init_state(self, ctm: Matrix) -> None:
+        """Match pdfminer-six 20250416+ color-space fields on older embedded builds."""
+        super().init_state(ctm)
+        if not hasattr(self, "scs"):
+            self.scs = None
+        if not hasattr(self, "ncs"):
+            self.ncs = None
+        if self.csmap and self.scs is None:
+            self.scs = self.ncs = next(iter(self.csmap.values()))
 
     def init_resources(self, resources: Dict[object, object]) -> None:
         # 重载设置 fontid 和 descent
@@ -109,15 +135,104 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
                 for xobjid, xobjstrm in dict_value(v).items():
                     self.xobjmap[xobjid] = xobjstrm
 
+    def _layout_mask_for_page(self) -> Optional[np.ndarray]:
+        layout_by_page = getattr(self.device, "layout", None)
+        if not layout_by_page:
+            return None
+        pageid = self._resolve_layout_page_id()
+        if pageid is None:
+            return None
+        return layout_by_page.get(pageid)
+
+    def _layout_pixel(self, px: float, py: float) -> Optional[int]:
+        """Map page-space point to layout mask value; None if mask unavailable."""
+        layout = self._layout_mask_for_page()
+        if layout is None:
+            return None
+        h, w = layout.shape
+        cx = int(np.clip(px, 0, w - 1))
+        # Layout mask rows follow pixmap/YOLO (row 0 = top); pdfminer y grows upward.
+        cy = int(np.clip(h - 1 - py, 0, h - 1))
+        return int(layout[cy, cx])
+
+    def _point_in_reserved_layout(self, x: float, y: float) -> bool:
+        """YOLO reserved pixels (layout value 0: figure/table/formula)."""
+        px, py = apply_matrix_pt(self.ctm, (x, y))
+        cls = self._layout_pixel(px, py)
+        return cls == 0 if cls is not None else False
+
+    @staticmethod
+    def _is_black_color(color: Color) -> bool:
+        if isinstance(color, Tuple):
+            if len(color) >= 3:
+                return all(c == 0 for c in color[:3])
+            return sum(color) == 0
+        return color == 0
+
+    def _is_black_nonstroking_color(self) -> bool:
+        ncolor = getattr(self.graphicstate, "ncolor", None)
+        if ncolor is None:
+            return False
+        return self._is_black_color(cast(Color, ncolor))
+
+    def _should_preserve_fill(self) -> bool:
+        """Drop solid-black nonstroking fills; keep colored fills everywhere.
+
+        Textbook PDFs often paint pie charts and header bands as page-stream vector fills
+        inside YOLO figure regions. Dropping all figure-region fills removes color art;
+        dropping only black fills removes ghost rectangles while preserving color.
+        """
+        if not self.curpath:
+            return False
+        return not self._is_black_nonstroking_color()
+
+    def _form_should_keep_original_stream(
+        self, bbox: Rect, form_matrix: Matrix
+    ) -> bool:
+        """Keep the XObject stream when it overlaps YOLO reserved (figure) layout."""
+        x0, y0, x1, y1 = bbox
+        ctm = mult_matrix(form_matrix, self.ctm)
+        corners = (
+            (x0, y0),
+            (x1, y0),
+            (x0, y1),
+            (x1, y1),
+            ((x0 + x1) * 0.5, (y0 + y1) * 0.5),
+        )
+        hits = 0
+        for x, y in corners:
+            px, py = apply_matrix_pt(ctm, (x, y))
+            cls = self._layout_pixel(px, py)
+            if cls == 0:
+                hits += 1
+        return hits >= 1
+
+    def _curpath_in_reserved_layout(self) -> bool:
+        if not self.curpath:
+            return False
+        for seg in self.curpath:
+            op = seg[0]
+            if op == "re" and len(seg) >= 5:
+                rx, ry, rw, rh = seg[1], seg[2], seg[3], seg[4]
+                corners = (
+                    (rx, ry),
+                    (rx + rw, ry),
+                    (rx, ry + rh),
+                    (rx + rw, ry + rh),
+                    (rx + rw * 0.5, ry + rh * 0.5),
+                )
+            elif op in ("m", "l", "c", "v", "y") and len(seg) >= 3:
+                corners = ((seg[-2], seg[-1]),)
+            else:
+                continue
+            for x, y in corners:
+                if self._point_in_reserved_layout(x, y):
+                    return True
+        return False
+
     def do_S(self) -> None:
         # 重载过滤非公式线条
         """Stroke path"""
-
-        def is_black(color: Color) -> bool:
-            if isinstance(color, Tuple):
-                return sum(color) == 0
-            else:
-                return color == 0
 
         if (
             len(self.curpath) == 2
@@ -125,7 +240,7 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
             and self.curpath[1][0] == "l"
             and apply_matrix_pt(self.ctm, self.curpath[0][-2:])[1]
             == apply_matrix_pt(self.ctm, self.curpath[1][-2:])[1]
-            and is_black(self.graphicstate.scolor)
+            and self._is_black_color(self.graphicstate.scolor)
         ):  # 独立直线，水平，黑色
             # print(apply_matrix_pt(self.ctm,self.curpath[0][-2:]),apply_matrix_pt(self.ctm,self.curpath[1][-2:]),self.graphicstate.scolor)
             self.device.paint_path(self.graphicstate, True, False, False, self.curpath)
@@ -135,36 +250,50 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
             self.curpath = []
 
     ############################################################
-    # 重载过滤非公式线条（F/B）
-    def do_f(self) -> None:
+    # 重载过滤非公式线条（F/B）— 図版マスク内のページ塗りは捨て、Form は元ストリーム維持
+    def do_f(self):
         """Fill path using nonzero winding number rule"""
-        # self.device.paint_path(self.graphicstate, False, True, False, self.curpath)
+        preserve = self._should_preserve_fill()
         self.curpath = []
+        if preserve:
+            return None
+        return _SKIP_FILL_OP
 
-    def do_F(self) -> None:
+    def do_F(self):
         """Fill path using nonzero winding number rule (obsolete)"""
+        return self.do_f()
 
-    def do_f_a(self) -> None:
+    def do_f_a(self):
         """Fill path using even-odd rule"""
-        # self.device.paint_path(self.graphicstate, False, True, True, self.curpath)
+        preserve = self._should_preserve_fill()
         self.curpath = []
+        if preserve:
+            return None
+        return _SKIP_FILL_OP
 
-    def do_B(self) -> None:
+    def do_B(self):
         """Fill and stroke path using nonzero winding number rule"""
-        # self.device.paint_path(self.graphicstate, True, True, False, self.curpath)
+        preserve = self._should_preserve_fill()
         self.curpath = []
+        if preserve:
+            return None
+        return _SKIP_FILL_OP
 
-    def do_B_a(self) -> None:
+    def do_B_a(self):
         """Fill and stroke path using even-odd rule"""
-        # self.device.paint_path(self.graphicstate, True, True, True, self.curpath)
+        preserve = self._should_preserve_fill()
         self.curpath = []
+        if preserve:
+            return None
+        return _SKIP_FILL_OP
 
     ############################################################
     # 重载返回调用参数（SCN）
     def do_SCN(self) -> None:
         """Set color for stroking operations."""
-        if self.graphicstate.scs:
-            n = self.graphicstate.scs.ncomponents
+        scs = getattr(self, "scs", None)
+        if scs:
+            n = scs.ncomponents
         else:
             if settings.STRICT:
                 raise PDFInterpreterError("No colorspace specified!")
@@ -175,8 +304,9 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
 
     def do_scn(self) -> None:
         """Set color for nonstroking operations"""
-        if self.graphicstate.ncs:
-            n = self.graphicstate.ncs.ncomponents
+        ncs = getattr(self, "ncs", None)
+        if ncs:
+            n = ncs.ncomponents
         else:
             if settings.STRICT:
                 raise PDFInterpreterError("No colorspace specified!")
@@ -217,6 +347,9 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
                 resources = dict_value(xobjres)
             else:
                 resources = self.resources.copy()
+            preserve_original_art = self._form_should_keep_original_stream(
+                bbox, matrix
+            )
             self.device.begin_figure(xobjid, bbox, matrix)
             ctm = mult_matrix(matrix, self.ctm)
             ops_base = interpreter.render_contents(
@@ -224,23 +357,24 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
                 [xobj],
                 ctm=ctm,
             )
-            self.graphicstate.ncs = interpreter.graphicstate.ncs
-            self.graphicstate.scs = interpreter.graphicstate.scs
+            self.ncs = getattr(interpreter, "ncs", None)
+            self.scs = getattr(interpreter, "scs", None)
             try:  # 有的时候 form 字体加不上这里会烂掉
                 self.device.fontid = interpreter.fontid
                 self.device.fontmap = interpreter.fontmap
                 ops_new = self.device.end_figure(xobjid)
-                ctm_inv = np.linalg.inv(np.array(ctm[:4]).reshape(2, 2))
-                np_version = np.__version__
-                if np_version.split(".")[0] >= "2":
-                    pos_inv = -np.asmatrix(ctm[4:]) * ctm_inv
-                else:
-                    pos_inv = -np.mat(ctm[4:]) * ctm_inv
-                a, b, c, d = ctm_inv.reshape(4).tolist()
-                e, f = pos_inv.tolist()[0]
-                self.obj_patch[self.xobjmap[xobjid].objid] = (
-                    f"q {ops_base}Q {a} {b} {c} {d} {e} {f} cm {ops_new}"
-                )
+                if not preserve_original_art:
+                    ctm_inv = np.linalg.inv(np.array(ctm[:4]).reshape(2, 2))
+                    np_version = np.__version__
+                    if np_version.split(".")[0] >= "2":
+                        pos_inv = -np.asmatrix(ctm[4:]) * ctm_inv
+                    else:
+                        pos_inv = -np.mat(ctm[4:]) * ctm_inv
+                    a, b, c, d = ctm_inv.reshape(4).tolist()
+                    e, f = pos_inv.tolist()[0]
+                    self.obj_patch[self.xobjmap[xobjid].objid] = (
+                        f"q {ops_base}Q {a} {b} {c} {d} {e} {f} cm {ops_new}"
+                    )
             except Exception:
                 pass
         elif subtype is LITERAL_IMAGE and "Width" in xobj and "Height" in xobj:
@@ -253,10 +387,11 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
 
     def process_page(self, page: PDFPage) -> None:
         # 重载设置 page 的 obj_patch
+        self._layout_page_id = page.pageno
         # log.debug("Processing page: %r", page)
         # print(page.mediabox,page.cropbox)
         # (x0, y0, x1, y1) = page.mediabox
-        (x0, y0, x1, y1) = page.cropbox
+        x0, y0, x1, y1 = page.cropbox
         if page.rotate == 90:
             ctm = (0, -1, 1, 0, -y0, x1)
         elif page.rotate == 180:
@@ -308,7 +443,7 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
             return
         while True:
             try:
-                (_, obj) = parser.nextobject()
+                _, obj = parser.nextobject()
             except PSEOF:
                 break
             if isinstance(obj, PSKeyword):
@@ -343,6 +478,8 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
                     else:
                         # log.debug("exec: %s", name)
                         targs = func()
+                        if targs is _SKIP_FILL_OP:
+                            continue
                         if targs is None:
                             targs = []
                         if not (name[0] == "T" or name in ["BI", "ID", "EMC"]):

@@ -596,11 +596,14 @@ class Lfm25GgufPdfTranslator(BaseTranslator):
                 pass
 
 
-class Gemma4LiteRTLMPdfTranslator(BaseTranslator):
-    """On-device Gemma 4 E2B IT LiteRT-LM (.litertlm). ctypes: swift_gemma4_litert_lm_pdf_translate."""
+class LiteRTLMPdfTranslator(BaseTranslator):
+    """On-device LiteRT-LM (.litertlm). ctypes: swift_litert_lm_pdf_translate."""
 
-    name = "gemma4_e2b_litert"
+    name = "litert_lm"
     lang_map = {}
+    _ctypes_symbol = "swift_litert_lm_pdf_translate"
+    _log_prefix = "LiteRTLMPdfTranslator"
+    _temp_out_prefix = "litert_lm_out_"
 
     def __init__(self, lang_in, lang_out, model, ignore_cache=False, **kwargs):
         super().__init__(lang_in, lang_out, model or "", ignore_cache)
@@ -612,7 +615,7 @@ class Gemma4LiteRTLMPdfTranslator(BaseTranslator):
         import ctypes
         try:
             main_program = ctypes.CDLL(None)
-            fn = main_program.swift_gemma4_litert_lm_pdf_translate
+            fn = getattr(main_program, self._ctypes_symbol)
             fn.restype = ctypes.c_int32
             fn.argtypes = [
                 ctypes.c_char_p,
@@ -623,11 +626,68 @@ class Gemma4LiteRTLMPdfTranslator(BaseTranslator):
             self._bridge_fn = fn
             return self._bridge_fn
         except (OSError, AttributeError) as e:
-            logger.warning("Gemma4LiteRTLMPdfTranslator: Failed to load swift_gemma4_litert_lm_pdf_translate: %s", e)
+            logger.warning(
+                "%s: Failed to load %s: %s",
+                self._log_prefix,
+                self._ctypes_symbol,
+                e,
+            )
             raise RuntimeError(
-                "Could not find swift_gemma4_litert_lm_pdf_translate. "
-                "Ensure Gemma 4 LiteRT-LM PDF bridge is compiled and the model is loaded."
+                f"Could not find {self._ctypes_symbol}. "
+                "Ensure LiteRT-LM PDF bridge is compiled and the model is loaded."
             ) from e
+
+    def translate_stream(self, text_list: list) -> list:
+        """Sequential on-device PDF segments (one ctypes bridge call per segment)."""
+        if not text_list:
+            return []
+        results = list(text_list)
+        to_translate = []
+        for i, t in enumerate(text_list):
+            if not t or not t.strip() or re.match(r"^\{v\d+\}$", t):
+                continue
+            if self.cache is not None and not self.ignore_cache:
+                cached = self.cache.get(t)
+                if cached is not None:
+                    results[i] = cached
+                    continue
+            to_translate.append((i, t))
+        if not to_translate:
+            return results
+        total = len(to_translate)
+        logger.warning(
+            "%s: translate_stream start segments=%d",
+            self._log_prefix,
+            total,
+        )
+        for seq, (i, original) in enumerate(to_translate, start=1):
+            try:
+                translated = self.do_translate(original)
+            except Exception as e:
+                logger.error(
+                    "%s: segment %d/%d failed: %s",
+                    self._log_prefix,
+                    seq,
+                    total,
+                    e,
+                )
+                translated = original
+            results[i] = translated
+            if self.cache is not None:
+                self.cache.set(original, translated)
+            if seq == 1 or seq == total or seq % 5 == 0:
+                logger.warning(
+                    "%s: translate_stream progress %d/%d",
+                    self._log_prefix,
+                    seq,
+                    total,
+                )
+        logger.warning(
+            "%s: translate_stream done segments=%d",
+            self._log_prefix,
+            total,
+        )
+        return results
 
     def do_translate(self, text: str) -> str:
         if not text or not text.strip():
@@ -635,11 +695,18 @@ class Gemma4LiteRTLMPdfTranslator(BaseTranslator):
         import tempfile
         import os
         bridge_fn = self._get_bridge_function()
+        logger.warning(
+            "%s: do_translate textLen=%d lang_in=%s lang_out=%s",
+            self._log_prefix,
+            len(text),
+            self.lang_in,
+            self.lang_out,
+        )
         with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False, encoding="utf-8") as f_in:
             f_in.write(text)
             input_path = f_in.name
         try:
-            out_fd, output_path = tempfile.mkstemp(suffix=".txt", prefix="gemma4_litert_lm_out_")
+            out_fd, output_path = tempfile.mkstemp(suffix=".txt", prefix=self._temp_out_prefix)
             os.close(out_fd)
             try:
                 ret = bridge_fn(
@@ -649,7 +716,12 @@ class Gemma4LiteRTLMPdfTranslator(BaseTranslator):
                     self.lang_out.encode("utf-8"),
                 )
                 if ret != 0:
-                    logger.error("Gemma4LiteRTLMPdfTranslator: swift_gemma4_litert_lm_pdf_translate returned %s", ret)
+                    logger.error(
+                        "%s: %s returned %s",
+                        self._log_prefix,
+                        self._ctypes_symbol,
+                        ret,
+                    )
                     return text
                 with open(output_path, "r", encoding="utf-8") as f_out:
                     return remove_control_characters(f_out.read())
@@ -665,15 +737,27 @@ class Gemma4LiteRTLMPdfTranslator(BaseTranslator):
                 pass
 
 
+class Gemma4LiteRTLMPdfTranslator(LiteRTLMPdfTranslator):
+    """Legacy pdf2zh service id for Gemma 4 E2B IT LiteRT-LM (alias bridge symbol)."""
+
+    name = "gemma4_e2b_litert"
+    _ctypes_symbol = "swift_gemma4_litert_lm_pdf_translate"
+    _log_prefix = "Gemma4LiteRTLMPdfTranslator"
+    _temp_out_prefix = "gemma4_litert_lm_out_"
+
+
 class AppleTranslator(BaseTranslator):
     """On-device Apple Translation via Swift bridge (iOS/macOS). Uses ctypes to call swift_apple_translate."""
 
     name = "apple"
     lang_map = {}
+    _APPLE_BATCH_SEP = "\n<<<APPLESEP>>>\n"
 
     def __init__(self, lang_in, lang_out, model, ignore_cache=False, **kwargs):
         super().__init__(lang_in, lang_out, model or "", ignore_cache)
         self._bridge_fn = None
+        self._utf8_bridge_fn = None
+        self._batch_bridge_fn = None
 
     def _get_bridge_function(self):
         if self._bridge_fn is not None:
@@ -698,9 +782,68 @@ class AppleTranslator(BaseTranslator):
                 "Ensure AppleTranslationBridge is compiled and bridgeService is set."
             ) from e
 
-    def do_translate(self, text: str) -> str:
-        if not text or not text.strip():
-            return text
+    def _get_utf8_bridge_function(self):
+        if self._utf8_bridge_fn is not None:
+            return self._utf8_bridge_fn
+        import ctypes
+        try:
+            main_program = ctypes.CDLL(None)
+            fn = main_program.swift_apple_translate_utf8
+            fn.restype = ctypes.c_int32
+            fn.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_int32,
+                ctypes.c_char_p,
+                ctypes.c_int32,
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+            ]
+            self._utf8_bridge_fn = fn
+            return self._utf8_bridge_fn
+        except (OSError, AttributeError):
+            return None
+
+    def _get_batch_bridge_function(self):
+        if self._batch_bridge_fn is not None:
+            return self._batch_bridge_fn
+        import ctypes
+        try:
+            main_program = ctypes.CDLL(None)
+            fn = main_program.swift_apple_translate_batch
+            fn.restype = ctypes.c_int32
+            fn.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+            ]
+            self._batch_bridge_fn = fn
+            return self._batch_bridge_fn
+        except (OSError, AttributeError) as e:
+            logger.warning("AppleTranslator: swift_apple_translate_batch not available: %s", e)
+            return None
+
+    def _call_utf8_bridge(self, text: str) -> str | None:
+        utf8_fn = self._get_utf8_bridge_function()
+        if utf8_fn is None:
+            return None
+        import ctypes
+        raw = text.encode("utf-8")
+        cap = max(len(raw) * 4 + 256, 4096)
+        out_buf = ctypes.create_string_buffer(cap)
+        ret = utf8_fn(
+            raw,
+            ctypes.c_int32(len(raw)),
+            out_buf,
+            ctypes.c_int32(cap),
+            self.lang_in.encode("utf-8"),
+            self.lang_out.encode("utf-8"),
+        )
+        if ret < 0:
+            return None
+        return out_buf.value[: ret].decode("utf-8")
+
+    def _call_file_bridge(self, text: str) -> str:
         import tempfile
         import os
         bridge_fn = self._get_bridge_function()
@@ -721,7 +864,7 @@ class AppleTranslator(BaseTranslator):
                     logger.error("AppleTranslator: swift_apple_translate returned %s", ret)
                     return text
                 with open(output_path, "r", encoding="utf-8") as f_out:
-                    return remove_control_characters(f_out.read())
+                    return f_out.read()
             finally:
                 try:
                     os.unlink(output_path)
@@ -732,6 +875,89 @@ class AppleTranslator(BaseTranslator):
                 os.unlink(input_path)
             except OSError:
                 pass
+
+    def _call_batch_bridge(self, texts: list) -> list:
+        import tempfile
+        import os
+        batch_fn = self._get_batch_bridge_function()
+        if batch_fn is None:
+            raise RuntimeError("swift_apple_translate_batch not available")
+        combined = self._APPLE_BATCH_SEP.join(texts)
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False, encoding="utf-8") as f_in:
+            f_in.write(combined)
+            input_path = f_in.name
+        try:
+            out_fd, output_path = tempfile.mkstemp(suffix=".txt", prefix="apple_batch_out_")
+            os.close(out_fd)
+            try:
+                ret = batch_fn(
+                    input_path.encode("utf-8"),
+                    output_path.encode("utf-8"),
+                    self.lang_in.encode("utf-8"),
+                    self.lang_out.encode("utf-8"),
+                )
+                if ret != 0:
+                    raise RuntimeError("swift_apple_translate_batch returned %s" % ret)
+                with open(output_path, "r", encoding="utf-8") as f_out:
+                    raw = f_out.read()
+                parts = raw.split(self._APPLE_BATCH_SEP)
+                if len(parts) != len(texts):
+                    logger.warning(
+                        "AppleTranslator: batch expected %d parts but got %d",
+                        len(texts),
+                        len(parts),
+                    )
+                return [remove_control_characters(p) for p in parts]
+            finally:
+                try:
+                    os.unlink(output_path)
+                except OSError:
+                    pass
+        finally:
+            try:
+                os.unlink(input_path)
+            except OSError:
+                pass
+
+    def do_translate(self, text: str) -> str:
+        if not text or not text.strip():
+            return text
+        if translated := self._call_utf8_bridge(text):
+            return remove_control_characters(translated)
+        return remove_control_characters(self._call_file_bridge(text))
+
+    def translate_stream(self, text_list: list) -> list:
+        if not text_list:
+            return []
+        results = list(text_list)
+        to_translate = []
+        for i, t in enumerate(text_list):
+            if not t or not t.strip() or re.match(r"^\{v\d+\}$", t):
+                continue
+            if self.cache is not None and not self.ignore_cache:
+                cached = self.cache.get(t)
+                if cached is not None:
+                    results[i] = cached
+                    continue
+            to_translate.append((i, t))
+        if not to_translate:
+            return results
+        try:
+            translated_parts = self._call_batch_bridge([t for _, t in to_translate])
+        except RuntimeError as e:
+            logger.error(
+                "AppleTranslator: batch failed; aborting PDF translation instead of writing source-language text: %s",
+                e,
+            )
+            raise
+        for idx, (i, original) in enumerate(to_translate):
+            translated = translated_parts[idx] if idx < len(translated_parts) else original
+            if not translated:
+                translated = original
+            results[i] = translated
+            if self.cache is not None:
+                self.cache.set(original, translated)
+        return results
 
 
 _MLKIT_BATCH_SEP = "\n<<<MLKITSEP>>>\n"
@@ -1158,19 +1384,92 @@ class OpenAITranslator(BaseTranslator):
         if not model:
             model = self.envs["OPENAI_MODEL"]
         super().__init__(lang_in, lang_out, model, ignore_cache)
+        # Embedded iOS Python often has no openai package (openai=None) or a broken stub.
+        openai_client_factory = (
+            getattr(openai, "OpenAI", None) if openai is not None else None
+        )
+        self._use_swift_bridge = openai_client_factory is None
+        self._bridge_fn = None
+        self.prompttext = prompt
+        think_filter_regex = r"^<think>.+?\n*(</think>|\n)*(</think>)\n*"
+        self.think_filter_regex = re.compile(think_filter_regex, flags=re.DOTALL)
+        if self._use_swift_bridge:
+            return
         self.options = {"temperature": 0}  # 随机采样可能会打断公式标记
-        self.client = openai.OpenAI(
+        self.client = openai_client_factory(
             base_url=base_url or self.envs["OPENAI_BASE_URL"],
             api_key=api_key or self.envs["OPENAI_API_KEY"],
         )
-        self.prompttext = prompt
         self.add_cache_impact_parameters("temperature", self.options["temperature"])
         self.add_cache_impact_parameters("prompt", self.prompt("", self.prompttext))
-        think_filter_regex = r"^<think>.+?\n*(</think>|\n)*(</think>)\n*"
         self.add_cache_impact_parameters("think_filter_regex", think_filter_regex)
-        self.think_filter_regex = re.compile(think_filter_regex, flags=re.DOTALL)
+
+    def _get_swift_bridge_function(self):
+        if self._bridge_fn is not None:
+            return self._bridge_fn
+        import ctypes
+
+        try:
+            main_program = ctypes.CDLL(None)
+            fn = main_program.swift_openai_pdf_translate
+            fn.restype = ctypes.c_int32
+            fn.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+            ]
+            self._bridge_fn = fn
+            return self._bridge_fn
+        except (OSError, AttributeError) as e:
+            logger.warning("OpenAITranslator: Failed to load swift_openai_pdf_translate: %s", e)
+            raise RuntimeError(
+                "Could not find swift_openai_pdf_translate. "
+                "Ensure OpenAIPdfTranslationBridge is compiled and bridgeService is set."
+            ) from e
+
+    def _call_swift_file_bridge(self, text: str) -> str:
+        import os
+        import tempfile
+
+        bridge_fn = self._get_swift_bridge_function()
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False, encoding="utf-8") as f_in:
+            f_in.write(text)
+            input_path = f_in.name
+        try:
+            out_fd, output_path = tempfile.mkstemp(suffix=".txt", prefix="openai_out_")
+            os.close(out_fd)
+            try:
+                ret = bridge_fn(
+                    input_path.encode("utf-8"),
+                    output_path.encode("utf-8"),
+                    self.lang_in.encode("utf-8"),
+                    self.lang_out.encode("utf-8"),
+                )
+                if ret != 0:
+                    logger.error("OpenAITranslator: swift_openai_pdf_translate returned %s", ret)
+                    raise RuntimeError(
+                        "On-device OpenAI PDF translation failed (swift_openai_pdf_translate). "
+                        "Check API key and network connectivity."
+                    )
+                with open(output_path, "r", encoding="utf-8") as f_out:
+                    return f_out.read()
+            finally:
+                try:
+                    os.unlink(output_path)
+                except OSError:
+                    pass
+        finally:
+            try:
+                os.unlink(input_path)
+            except OSError:
+                pass
 
     def do_translate(self, text) -> str:
+        if self._use_swift_bridge:
+            translated = self._call_swift_file_bridge(text)
+            content = self.think_filter_regex.sub("", translated).strip()
+            return remove_control_characters(content)
         response = self.client.chat.completions.create(
             model=self.model,
             **self.options,
